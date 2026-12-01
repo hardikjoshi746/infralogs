@@ -1,0 +1,31 @@
+services:
+  payment:
+    build:
+      context: .
+      args:
+        SERVICE: payment
+    ports:
+      - "8001:8000"
+    volumes:
+      - .:/app
+      - /app/.venv
+  order:
+    build:
+      context: .
+      args:
+        SERVICE: order
+    ports:
+      - "8003:8000"
+    volumes:
+      - .:/app
+      - /app/.venv
+  user:
+    build:
+      context: .
+      args:
+        SERVICE: user
+    ports:
+      - "8002:8000"
+    volumes:
+      - .:/app
+      - /app/.venv
