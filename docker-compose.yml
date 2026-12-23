@@ -5,27 +5,86 @@ services:
       args:
         SERVICE: payment
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     volumes:
-      - .:/app
-      - /app/.venv
-  order:
-    build:
-      context: .
-      args:
-        SERVICE: order
-    ports:
-      - "8003:8000"
-    volumes:
-      - .:/app
-      - /app/.venv
+      - ./services:/app/services:ro
+      - ./shared:/app/shared:ro
+    environment:
+      - ENV=${ENV:-development}
+      - ANONYMIZE_SECRET=${ANONYMIZE_SECRET:-change-me-before-prod}
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
   user:
     build:
       context: .
       args:
         SERVICE: user
     ports:
-      - "8002:8000"
+      - "127.0.0.1:8002:8000"
     volumes:
-      - .:/app
-      - /app/.venv
+      - ./services:/app/services:ro
+      - ./shared:/app/shared:ro
+    environment:
+      - ENV=${ENV:-development}
+      - ANONYMIZE_SECRET=${ANONYMIZE_SECRET:-change-me-before-prod}
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  order:
+    build:
+      context: .
+      args:
+        SERVICE: order
+    ports:
+      - "127.0.0.1:8003:8000"
+    volumes:
+      - ./services:/app/services:ro
+      - ./shared:/app/shared:ro
+    environment:
+      - ENV=${ENV:-development}
+      - ANONYMIZE_SECRET=${ANONYMIZE_SECRET:-change-me-before-prod}
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

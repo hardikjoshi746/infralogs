@@ -11,3 +11,9 @@ wheels/
 
 # Claude session state
 CLAUDE.md
+
+# Claude Code metadata
+.claude/
+
+# Personal files
+a.py
