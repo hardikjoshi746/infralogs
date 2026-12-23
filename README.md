@@ -26,6 +26,9 @@ InfraLogs is a self-hosted alternative that goes further: it correlates errors a
 |------|-----------|--------|
 | 1 | Demo services (payment, user, order) | Done |
 | 2 | Shared Dockerfile + docker-compose | Done |
+| — | Shared middleware (trace ID, rate limit, concurrency, body size) | Done |
+| — | Shared log schema (`LogEvent` + schema versioning model) | Done |
+| — | Security hardening (PII anonymization, DDoS protection, data leak fixes) | Done |
 | 3 | Log shipper | Planned |
 | 4 | Redis Streams + consumer groups | Planned |
 | 5 | Processor workers + Postgres schema | Planned |
@@ -33,7 +36,6 @@ InfraLogs is a self-hosted alternative that goes further: it correlates errors a
 | 7 | Cross-service correlator | Planned |
 | 8 | Alert manager | Planned |
 | 9 | WebSocket dashboard | Planned |
-| — | Structured log schema versioning | Planned |
 | — | Dead letter queue | Planned |
 | — | LLM cost budgeting + token rate limiter | Planned |
 | — | Log sampling with adaptive rate control | Planned |
@@ -55,32 +57,48 @@ Realistic log-generating services included out of the box. Each simulates real l
 | user | 8002 | `POST /user/register`, `POST /user/login` |
 | order | 8003 | `POST /order/create`, `GET /order/{order_id}` |
 
-All three are FastAPI apps using `structlog` for structured JSON output. Each request logs `service`, `status`, and `latency_ms` on every response — exactly the shape the processor workers will consume downstream.
+All three are FastAPI apps using `structlog` for structured JSON output. Each request logs `service`, `status`, and `latency_ms` on every response. PII is anonymized at the source using HMAC-SHA256 — raw emails, names, and user IDs never appear in logs.
 
 **Example log line from payment service:**
 ```json
 {
-  "event": "payment.request",
+  "event": "payment.success",
   "log_level": "info",
   "service": "payment",
-  "user_id": "u_123",
-  "amount": 49.99,
+  "user_id_hash": "a3f12b9c1d4e8f2a",
   "status": "success",
-  "latency_ms": 213.4
+  "latency_ms": 213.4,
+  "trace_id": "3f1a9c2b-ad8e-440a-a290-e272b87c8e77"
 }
 ```
 
+### Shared middleware (`shared/`)
+
+A `shared/` module provides security and observability primitives used by all three services:
+
+| Module | What it does |
+|--------|-------------|
+| `shared/middleware.py` | `TraceIDMiddleware` — generates/propagates `X-Trace-ID` on every request; `RequestSizeLimitMiddleware` — 413 on body > 64KB; `ConcurrencyLimitMiddleware` — 503 when > 100 in-flight requests; `RateLimitMiddleware` — token bucket, 10 req/s per IP, burst of 20 |
+| `shared/log_schema.py` | `LogEvent` Pydantic model — the canonical envelope all pipeline components validate against, with `schema_version` for forward compatibility |
+| `shared/security.py` | `anonymize()` — HMAC-SHA256 with a secret key, 16-char hex output; `safe_trace_id()` — validates client-supplied trace IDs against an allowlist pattern |
+
+All middleware is implemented as pure ASGI (not `BaseHTTPMiddleware`) to avoid per-request memory copies under load.
+
 ### Shared Docker setup
 
-A single `Dockerfile` at the repo root serves all three services. The `ARG SERVICE` build argument selects which service to run — no per-service Dockerfiles, no duplication.
+A single `Dockerfile` at the repo root serves all three services. The `ARG SERVICE` build argument selects which service to run — no per-service Dockerfiles, no duplication. Containers run as a non-root `app` user.
 
 ```dockerfile
 ARG SERVICE
-ENV SERVICE=${SERVICE}
-CMD uv run uvicorn services.${SERVICE}.main:app --host 0.0.0.0 --port 8000
+RUN groupadd --system app && useradd --system --gid app --create-home app \
+    && chown -R app:app /app
+USER app
+CMD uv run uvicorn services.${SERVICE}.main:app \
+    --host 0.0.0.0 --port 8000 --no-server-header \
+    --limit-concurrency 200 --timeout-keep-alive 5
 ```
 
-`docker-compose.yml` builds all three with the correct `SERVICE` arg and maps them to ports 8001–8003. The `.venv` directory is protected via an anonymous volume so a host-mounted bind doesn't clobber the container's installed packages.
+`docker-compose.yml` builds all three with the correct `SERVICE` arg, maps them to ports 8001–8003 (localhost-only), enforces 256MB memory and 0.5 CPU limits per container, and caps Docker log files at 10MB × 3 files to prevent disk exhaustion under load.
 
 ---
 
@@ -106,7 +124,7 @@ curl -X POST http://localhost:8001/payment/process \
 # User register
 curl -X POST http://localhost:8002/user/register \
   -H "Content-Type: application/json" \
-  -d '{"name": "Alice", "email": "alice@example.com", "password": "secret"}'
+  -d '{"name": "Alice", "email": "alice@example.com", "password": "secret123"}'
 
 # Order create
 curl -X POST http://localhost:8003/order/create \
@@ -320,42 +338,50 @@ with a 60s TTL to reduce round-trips under load.
 
 Logs are some of the most sensitive data in a system. A single log line can contain passwords, tokens, and PII if a developer wasn't careful. InfraLogs ships logs to Redis, stores them in Postgres, and sends context to Claude Haiku — a third-party API. Every one of those steps is a data leak vector.
 
-**PII Scrubber (at ingestion, before Redis)**
-Scans every log entry and redacts known sensitive patterns before anything enters the pipeline:
+### Built
+
+**HMAC Anonymization at source**
+PII is never logged raw. Every service anonymizes sensitive fields using HMAC-SHA256 with a secret key before writing to stdout. The key is injected via `ANONYMIZE_SECRET` env var — without it, hashes cannot be reversed even with a precomputed rainbow table.
 
 ```python
-REDACT_PATTERNS = {
-    "password":    r".+",
-    "card_number": r"\d{16}",
-    "cvv":         r"\d{3,4}",
-    "jwt":         r"eyJ[A-Za-z0-9._-]+",
-    "email":       r"[^@]+@[^@]+\.[^@]+",
-    "ssn":         r"\d{3}-\d{2}-\d{4}",
-}
+def anonymize(value: str) -> str:
+    return hmac.new(_ANONYMIZE_KEY, value.encode(), "sha256").hexdigest()[:16]
 ```
 
-Matched values are replaced with `[REDACTED]` before writing to Redis Streams.
+**Responses never echo input**
+No endpoint returns the data submitted to it. `POST /user/register` returns `{id, status}` — not name or email. `POST /payment/process` returns `{status, transaction_id}` — not user_id or amount. Data that doesn't leave the server can't be intercepted.
 
-**Schema Allowlist**
-Only fields defined in the `LogEntry` schema are allowed through. Unknown fields are dropped entirely — not stored, not shipped, not analyzed.
+**DDoS protection**
+Four middleware layers on every service: request body size cap (64KB), per-IP token-bucket rate limit (10 req/s, burst 20), concurrency cap (100 in-flight), and uvicorn `--limit-concurrency 200 --timeout-keep-alive 5` for slowloris protection. Health check endpoints bypass all limits so monitoring always works.
 
-**Anonymization over Redaction (for correlation)**
-Redaction destroys the value. Anonymization preserves the pattern (`john@gmail.com` → `user_4f2a@domain.com`). Cross-service correlation still works without storing who anyone is.
+**bcrypt off the event loop**
+`/user/register` runs `bcrypt.hashpw` in a thread pool via `run_in_executor`, capped at 3 concurrent operations with a semaphore. This prevents a request flood from blocking the entire event loop with CPU-bound hashing.
 
-**LLM Payload Audit (before sending to Haiku)**
-Final scan before the payload leaves your infrastructure. High-entropy strings — likely API keys or tokens — abort the call and flag the entry rather than sending it to a third-party API.
+**Trace ID validation**
+Client-supplied `X-Trace-ID` headers are validated against `^[a-zA-Z0-9_\-]{1,64}$` before being bound to the structlog context. Malicious payloads are silently replaced with a fresh UUID.
 
-```python
-def has_secrets(text: str) -> bool:
-    entropy = calculate_shannon_entropy(text)
-    return entropy > 4.5
-```
+**Sanitized error responses**
+Pydantic validation errors return `{"error_code": "VALIDATION_ERROR"}` — no field names, no constraint details, no stack trace. Unhandled exceptions return `{"error_code": "INTERNAL_ERROR"}`. The server header is removed from all responses (`--no-server-header`).
 
-**Field-level Encryption in Postgres**
-Sensitive fields encrypted at rest. The anomaly detector works on patterns, not raw values.
+**Non-root containers**
+All containers run as a system `app` user. `chown -R app:app /app` at build time. Combined with read-only bind mounts and 256MB memory limits, the blast radius of a container compromise is bounded.
 
-**Audit Log**
-Every access to a log entry — by a worker, the dashboard, or the LLM — is recorded in a separate append-only `audit_log` table.
+**Log rotation**
+Docker log files capped at 10MB × 3 files per service. Prevents a request flood from filling disk and taking down the host.
+
+### Planned (before pipeline goes live)
+
+**PII Scrubber** — regex-based scrubber in the log shipper, runs before any Redis write, catches patterns the source-level anonymization misses.
+
+**Schema Allowlist** — only fields defined in `LogEvent` pass through the shipper. Unknown fields are dropped.
+
+**LLM Payload Audit** — Shannon entropy check before every Claude Haiku call. High-entropy strings (API keys, JWTs) abort the call rather than exfiltrating to a third-party API.
+
+**Field-level Encryption in Postgres** — `pgcrypto` on sensitive columns. Designed into the schema from day one.
+
+**Audit Log** — append-only `audit_log` table. Every read of a log entry — by a worker, the dashboard, or the LLM — is recorded.
+
+See `SECURITY.md` for the full finding list, per-step requirements, and remediation priority queue.
 
 ---
 
