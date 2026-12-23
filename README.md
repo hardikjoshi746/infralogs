@@ -29,8 +29,8 @@ InfraLogs is a self-hosted alternative that goes further: it correlates errors a
 | — | Shared middleware (trace ID, rate limit, concurrency, body size) | Done |
 | — | Shared log schema (`LogEvent` + schema versioning model) | Done |
 | — | Security hardening (PII anonymization, DDoS protection, data leak fixes) | Done |
-| 3 | Log shipper | Planned |
-| 4 | Redis Streams + consumer groups | Planned |
+| 3 | Log shipper | Done |
+| 4 | Redis Streams + consumer groups | Done |
 | 5 | Processor workers + Postgres schema | Planned |
 | 6 | Anomaly detector (Claude Haiku) | Planned |
 | 7 | Cross-service correlator | Planned |
@@ -181,19 +181,41 @@ The pipeline after Redis Streams is identical regardless of log source — Docke
 
 ## What's Coming
 
-### Step 3 — Log Shipper
+### Log Shipper (`shipper/`)
 
-Reads stdout from running containers via the Docker SDK, parses each JSON line, and writes it to a Redis Stream (`logs:raw`). This is where PII scrubbing and schema enforcement happen — before anything enters the queue.
+Reads stdout from all labeled containers via the Docker socket, parses each line against the `LogEvent` schema, and writes valid events to a Redis Stream. Invalid lines (tracebacks, plain text) are skipped with a warning — the shipper never crashes on bad input.
 
-### Step 4 — Redis Streams + Consumer Groups
+```
+Docker socket → docker-py → parser.py → LogEvent validation → XADD logs *
+```
 
-`logs:raw` is a durable, ordered stream. Consumer groups let multiple processor workers pull from it in parallel with at-least-once delivery guarantees. If a worker crashes mid-processing, the message is redelivered — nothing is silently dropped.
+| File | What it does |
+|------|-------------|
+| `shipper/docker_watcher.py` | Discovers labeled containers, one background thread per container, reconnects on failure |
+| `shipper/parser.py` | Raw bytes → JSON → LogEvent, 3-stage validation with truncated warning on failure |
+| `shipper/redis_client.py` | `XADD` with `MAXLEN ~ 100000`, creates consumer group `processors` on first run |
 
-This is where the **Redis Streams + consumer groups** concept is introduced in depth: how `XADD`, `XREADGROUP`, and `XACK` work, and why this model gives you backpressure for free.
+Container discovery uses labels (`infralogs.collect=true`) — add a new service and the shipper picks it up automatically within 10 seconds. No code changes.
+
+### Redis Streams
+
+`logs` stream holds up to 100k entries before trimming oldest. The `processors` consumer group is created on shipper startup with `BUSYGROUP` handling for safe restarts.
+
+```bash
+# Inspect the stream
+docker exec infralogs-redis-1 redis-cli XLEN logs
+docker exec infralogs-redis-1 redis-cli XRANGE logs - + COUNT 5
+```
+
+Each entry is a flat key-value map with `service`, `event`, `level`, `timestamp`, `trace_id`, `schema_version`, and `payload`. The Redis message ID (`1798064087526-0`) embeds the Unix millisecond timestamp — entries are chronologically ordered by design.
+
+---
+
+## What's Coming
 
 ### Step 5 — Processor Workers + Postgres Schema
 
-Workers consume from `logs:raw`, enrich each entry (normalize timestamps, attach derived fields), and write to Postgres. Idempotency is enforced here: each log entry carries a stable ID so reprocessing a message on retry doesn't create duplicates.
+Workers consume from `logs`, enrich each entry (normalize timestamps, attach derived fields), and write to Postgres. Idempotency is enforced here: each log entry carries a stable ID so reprocessing a message on retry doesn't create duplicates.
 
 Also covers **backpressure** (slow consumers apply implicit pressure on producers) and **auto-scaling** (spawn additional workers when queue depth crosses a threshold).
 
@@ -433,7 +455,17 @@ InfraLogs/
 │   ├── payment/main.py     # POST /payment/process
 │   ├── user/main.py        # POST /user/register, POST /user/login
 │   └── order/main.py       # POST /order/create, GET /order/{order_id}
-├── shipper/                # (planned) log shipper
+├── shared/
+│   ├── middleware.py       # TraceID, RateLimit, Concurrency, BodySize middleware
+│   ├── log_schema.py       # LogEvent Pydantic model
+│   ├── security.py         # HMAC anonymization, trace ID validation
+│   └── logging.py          # structlog JSON configuration
+├── shipper/
+│   ├── Dockerfile          # Standalone image, runs as root (Docker socket access)
+│   ├── main.py             # Entry point: ping Redis, ensure group, start watching
+│   ├── docker_watcher.py   # Container discovery + per-container streaming threads
+│   ├── parser.py           # Raw bytes → LogEvent, skip bad lines
+│   └── redis_client.py     # XADD to Redis Stream, BUSYGROUP handling
 ├── processor/              # (planned) worker pool
 ├── detector/               # (planned) anomaly detection
 ├── dashboard/              # (planned) WebSocket UI
