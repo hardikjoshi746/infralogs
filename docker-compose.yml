@@ -1,9 +1,51 @@
 services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6380:6379"
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  shipper:
+    build:
+      context: .
+      dockerfile: shipper/Dockerfile
+    # Docker socket access requires root — non-root provides no security benefit
+    # when the process already has socket access (socket == root on host)
+    user: root
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./shipper:/app/shipper:ro
+      - ./shared:/app/shared:ro
+    environment:
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.25'
+    restart: on-failure
+
   payment:
     build:
       context: .
       args:
         SERVICE: payment
+    labels:
+      - "infralogs.collect=true"
+      - "infralogs.service=payment"
     ports:
       - "127.0.0.1:8001:8000"
     volumes:
@@ -34,6 +76,9 @@ services:
       context: .
       args:
         SERVICE: user
+    labels:
+      - "infralogs.collect=true"
+      - "infralogs.service=user"
     ports:
       - "127.0.0.1:8002:8000"
     volumes:
@@ -64,6 +109,9 @@ services:
       context: .
       args:
         SERVICE: order
+    labels:
+      - "infralogs.collect=true"
+      - "infralogs.service=order"
     ports:
       - "127.0.0.1:8003:8000"
     volumes:

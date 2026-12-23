@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from shared.logging import configure_logging
 from shared.middleware import (
     ConcurrencyLimitMiddleware,
     RateLimitMiddleware,
@@ -17,6 +18,8 @@ from shared.middleware import (
     TraceIDMiddleware,
 )
 from shared.security import anonymize
+
+configure_logging()
 
 _is_prod = os.getenv("ENV") == "production"
 
