@@ -3,7 +3,7 @@ import os
 import re
 
 _ANONYMIZE_KEY = os.environ.get("ANONYMIZE_SECRET", "change-me-before-prod").encode()
-_TRACE_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,64}$")
+_TRACE_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,64}\Z")
 
 
 def anonymize(value: str) -> str:
