@@ -31,12 +31,12 @@ InfraLogs is a self-hosted alternative that goes further: it correlates errors a
 | — | Security hardening (PII anonymization, DDoS protection, data leak fixes) | Done |
 | 3 | Log shipper | Done |
 | 4 | Redis Streams + consumer groups | Done |
-| 5 | Processor workers + Postgres schema | Planned |
+| 5 | Processor workers + Postgres schema | Done |
 | 6 | Anomaly detector (Claude Haiku) | Planned |
 | 7 | Cross-service correlator | Planned |
 | 8 | Alert manager | Planned |
 | 9 | WebSocket dashboard | Planned |
-| — | Dead letter queue | Planned |
+| — | Dead letter queue | Done |
 | — | LLM cost budgeting + token rate limiter | Planned |
 | — | Log sampling with adaptive rate control | Planned |
 | — | SLO tracker + error budget monitoring | Planned |
@@ -211,13 +211,33 @@ Each entry is a flat key-value map with `service`, `event`, `level`, `timestamp`
 
 ---
 
+### Processor Workers (`processor/`)
+
+Consume from the `logs` Redis Stream, parse flat fields back to typed `LogEvent`, and persist to Postgres. Three reliability guarantees:
+
+- **Idempotency** — `redis_message_id` is a `UNIQUE` constraint in Postgres. `ON CONFLICT DO NOTHING` on insert means reprocessing a message on retry (after crash, rebalance, or restart) is a safe no-op.
+- **Dead letter queue** — messages unprocessable after `MAX_DELIVERY_COUNT=3` deliveries are routed to the `dlq` stream with `dlq_reason`, `dlq_original_id`, and `dlq_routed_at` for diagnosis. Never silently dropped.
+- **Crash recovery** — `XAUTOCLAIM` reclaims messages that have been pending (unACKed) for >30s — the crash scenario where a worker died after reading but before ACKing.
+
+| File | What it does |
+|------|-------------|
+| `processor/migrations/001_initial.sql` | `logs` table (redis_message_id UNIQUE, payload JSONB, retention_tier) + `alert_history` for future Alert Manager |
+| `processor/db.py` | asyncpg pool, `pg_advisory_xact_lock` for concurrent migration safety, `insert_log()` returning True/False for insert vs duplicate |
+| `processor/worker.py` | XREADGROUP loop, XPENDING delivery count check, DLQ routing, XAUTOCLAIM crash recovery, graceful shutdown via asyncio.Event |
+| `processor/main.py` | SIGTERM/SIGINT → shutdown_event, consumer_name from WORKER_ID env or hostname |
+
+```bash
+# Check how many logs are in Postgres
+docker exec infralogs-postgres-1 psql -U infralogs -c "SELECT service, count(*) FROM logs GROUP BY service ORDER BY service;"
+
+# Inspect the DLQ
+docker exec infralogs-redis-1 redis-cli XLEN dlq
+docker exec infralogs-redis-1 redis-cli XRANGE dlq - + COUNT 5
+```
+
+---
+
 ## What's Coming
-
-### Step 5 — Processor Workers + Postgres Schema
-
-Workers consume from `logs`, enrich each entry (normalize timestamps, attach derived fields), and write to Postgres. Idempotency is enforced here: each log entry carries a stable ID so reprocessing a message on retry doesn't create duplicates.
-
-Also covers **backpressure** (slow consumers apply implicit pressure on producers) and **auto-scaling** (spawn additional workers when queue depth crosses a threshold).
 
 ### Step 6 — Anomaly Detector
 
@@ -466,7 +486,13 @@ InfraLogs/
 │   ├── docker_watcher.py   # Container discovery + per-container streaming threads
 │   ├── parser.py           # Raw bytes → LogEvent, skip bad lines
 │   └── redis_client.py     # XADD to Redis Stream, BUSYGROUP handling
-├── processor/              # (planned) worker pool
+├── processor/
+│   ├── Dockerfile          # Standalone image, runs alongside shipper
+│   ├── main.py             # Entry point: SIGTERM handler, ping Redis+Postgres, run worker
+│   ├── worker.py           # XREADGROUP loop, DLQ routing, XAUTOCLAIM crash recovery
+│   ├── db.py               # asyncpg pool, migration runner, idempotent insert_log()
+│   └── migrations/
+│       └── 001_initial.sql # logs + alert_history tables, redis_message_id UNIQUE
 ├── detector/               # (planned) anomaly detection
 ├── dashboard/              # (planned) WebSocket UI
 └── CLAUDE.md               # Build state and session context
