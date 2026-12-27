@@ -3,7 +3,7 @@ services:
     image: redis:7-alpine
     ports:
       - "127.0.0.1:6380:6379"
-    command: redis-server --maxmemory 256mb --maxmemory-policy noeviction
+    command: redis-server --maxmemory 256mb --maxmemory-policy noeviction --requirepass ${REDIS_PASSWORD:-infralogs-dev}
     deploy:
       resources:
         limits:
@@ -27,7 +27,7 @@ services:
       - ./shipper:/app/shipper:ro
       - ./shared:/app/shared:ro
     environment:
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-infralogs-dev}@redis:6379}
     depends_on:
       redis:
         condition: service_healthy
@@ -164,7 +164,7 @@ services:
       context: .
       dockerfile: processor/Dockerfile
     environment:
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-infralogs-dev}@redis:6379}
       - DATABASE_URL=${DATABASE_URL:-postgresql://infralogs:infralogs-dev@postgres:5432/infralogs}
       - WORKER_ID=${WORKER_ID:-worker-1}
     depends_on:

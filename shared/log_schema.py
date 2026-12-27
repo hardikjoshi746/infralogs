@@ -1,5 +1,6 @@
+import json
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class LogEvent(BaseModel):
@@ -16,3 +17,12 @@ class LogEvent(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
     model_config = {"extra": "ignore"}
+
+    @field_validator("payload")
+    @classmethod
+    def payload_max_size(cls, v: dict) -> dict:
+        # 8KB cap: prevents oversized payloads from filling Redis, bloating Postgres,
+        # and — critically — consuming the entire Claude API token budget in one LLM call.
+        if len(json.dumps(v)) > 8192:
+            raise ValueError("payload exceeds 8KB limit")
+        return v

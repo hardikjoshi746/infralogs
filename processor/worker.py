@@ -55,8 +55,13 @@ async def route_to_dlq(
     being redelivered. The DLQ entry carries the original fields plus
     dlq_reason and dlq_original_id for diagnosis.
     """
+    # Only preserve safe, non-PII metadata in the DLQ entry.
+    # Writing raw fields verbatim would preserve any PII that slipped into
+    # the payload, defeating the anonymization in the source services.
     dlq_entry = {
-        **fields,
+        "service": fields.get("service", "unknown"),
+        "event": fields.get("event", "unknown"),
+        "level": fields.get("level", "unknown"),
         "dlq_reason": reason,
         "dlq_original_id": message_id,
         "dlq_routed_at": datetime.now(tz=timezone.utc).isoformat(),
@@ -129,7 +134,9 @@ async def process_batch(
                 redis_client,
                 message_id,
                 fields,
-                reason=f"parse_error:{type(exc).__name__}:{exc}",
+                # Omit exc message — Pydantic ValidationError messages can
+                # include the field values that failed validation.
+                reason=f"parse_error:{type(exc).__name__}",
             )
             structlog.contextvars.clear_contextvars()
             continue
@@ -138,10 +145,12 @@ async def process_batch(
         try:
             inserted = await insert_log(pool, event, message_id)
         except asyncpg.PostgresError as exc:
+            # Log only the error class — asyncpg error messages can include
+            # table names, column names, and partial query text.
             logger.error(
                 "processor.worker.postgres_error",
                 message_id=message_id,
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             structlog.contextvars.clear_contextvars()
             continue

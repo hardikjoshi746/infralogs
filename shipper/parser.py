@@ -23,11 +23,13 @@ def parse_line(raw: bytes, container_name: str) -> LogEvent | None:
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        logger.warning("shipper.parse.not_json", container=container_name, line=text[:120])
+        # Do not log the raw line — it may contain PII from a debug print or
+        # stack trace that bypasses the HMAC anonymization in the services.
+        logger.warning("shipper.parse.not_json", container=container_name)
         return None
 
     try:
         return LogEvent.model_validate(data)
     except Exception:
-        logger.warning("shipper.parse.schema_error", container=container_name, line=text[:120])
+        logger.warning("shipper.parse.schema_error", container=container_name)
         return None

@@ -57,7 +57,11 @@ class RequestSizeLimitMiddleware:
 
         headers = dict(scope.get("headers", []))
         content_length = headers.get(b"content-length")
-        if content_length and int(content_length) > self.max_body_bytes:
+        try:
+            cl_int = int(content_length) if content_length else 0
+        except (ValueError, TypeError):
+            cl_int = 0
+        if cl_int > self.max_body_bytes:
             response = JSONResponse(
                 {"error": "payload_too_large", "message": f"Body exceeds {self.max_body_bytes} bytes"},
                 status_code=413,

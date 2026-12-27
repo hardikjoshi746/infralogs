@@ -21,11 +21,11 @@ MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 async def main() -> None:
     consumer_name = os.environ.get("WORKER_ID") or socket.gethostname()
     redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379")
-    # DATABASE_URL contains credentials — never log it
-    database_url = os.environ.get(
-        "DATABASE_URL",
-        "postgresql://infralogs:infralogs-dev@localhost:5432/infralogs",
-    )
+    # DATABASE_URL contains credentials — never log it.
+    # No fallback: crash on startup rather than run with known-plaintext credentials.
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL env var is not set. Copy .env.example to .env.")
 
     logger.info("processor.starting", consumer_name=consumer_name)
 
