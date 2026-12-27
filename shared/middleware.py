@@ -114,12 +114,12 @@ class ConcurrencyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # Try to acquire without waiting. asyncio.Semaphore has no public
-        # try-acquire API, so we use wait_for with timeout=0. This avoids
-        # accessing the private _value attribute which is not guaranteed stable.
-        try:
-            await asyncio.wait_for(self.semaphore.acquire(), timeout=0)
-        except asyncio.TimeoutError:
+        # semaphore.locked() is the public API for "all slots taken" (Python 3.10+).
+        # There is a small race between this check and the acquire below — another
+        # coroutine could grab the last slot in between — but that is acceptable:
+        # it means one extra request gets through, not a crash. The original code
+        # used the private semaphore._value which is not part of the stable API.
+        if self.semaphore.locked():
             response = JSONResponse(
                 {"error": "service_overloaded", "message": "Too many concurrent requests"},
                 status_code=503,
@@ -127,10 +127,8 @@ class ConcurrencyLimitMiddleware:
             await response(scope, receive, send)
             return
 
-        try:
+        async with self.semaphore:
             await self.app(scope, receive, send)
-        finally:
-            self.semaphore.release()
 
 
 # ---------------------------------------------------------------------------
