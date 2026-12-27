@@ -136,3 +136,52 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: infralogs
+      POSTGRES_USER: infralogs
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-infralogs-dev}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U infralogs -d infralogs"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: on-failure
+
+  processor:
+    build:
+      context: .
+      dockerfile: processor/Dockerfile
+    environment:
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - DATABASE_URL=${DATABASE_URL:-postgresql://infralogs:infralogs-dev@postgres:5432/infralogs}
+      - WORKER_ID=${WORKER_ID:-worker-1}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./processor:/app/processor:ro
+      - ./shared:/app/shared:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+    stop_grace_period: 15s
+    restart: on-failure
+
+volumes:
+  postgres_data:
