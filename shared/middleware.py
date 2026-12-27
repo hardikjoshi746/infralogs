@@ -114,7 +114,12 @@ class ConcurrencyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        if self.semaphore.locked() and self.semaphore._value == 0:
+        # Try to acquire without waiting. asyncio.Semaphore has no public
+        # try-acquire API, so we use wait_for with timeout=0. This avoids
+        # accessing the private _value attribute which is not guaranteed stable.
+        try:
+            await asyncio.wait_for(self.semaphore.acquire(), timeout=0)
+        except asyncio.TimeoutError:
             response = JSONResponse(
                 {"error": "service_overloaded", "message": "Too many concurrent requests"},
                 status_code=503,
@@ -122,8 +127,10 @@ class ConcurrencyLimitMiddleware:
             await response(scope, receive, send)
             return
 
-        async with self.semaphore:
+        try:
             await self.app(scope, receive, send)
+        finally:
+            self.semaphore.release()
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +142,10 @@ class RateLimitMiddleware:
         self.app = app
         self.rate = requests_per_second
         self.burst = burst
+        # NOTE: state is in-process only. Each service replica has its own
+        # independent counter — a client hitting 3 replicas sees 3× the limit.
+        # For a single-instance dev setup this is correct. A production deployment
+        # would use Redis-backed counters (e.g. a sliding window with INCR + EXPIRE).
         self._tokens: dict[str, float] = defaultdict(lambda: float(burst))
         self._last: dict[str, float] = defaultdict(time.monotonic)
 
@@ -147,6 +158,12 @@ class RateLimitMiddleware:
         if scope.get("path", "").startswith("/health"):
             await self.app(scope, receive, send)
             return
+
+        # Evict all entries when the dict grows past 10k to prevent unbounded memory
+        # growth from IP-scanning bots. Resets all counters — acceptable as a rare event.
+        if len(self._tokens) > 10_000:
+            self._tokens.clear()
+            self._last.clear()
 
         client = scope.get("client")
         ip = client[0] if client else "unknown"

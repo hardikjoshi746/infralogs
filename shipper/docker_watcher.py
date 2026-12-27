@@ -100,15 +100,17 @@ async def _stream_container(container, redis_client) -> None:
             return
 
 
-async def watch(redis_client) -> None:
+async def watch(redis_client, shutdown_event: asyncio.Event) -> None:
     """Discover labeled containers and start a streaming task for each.
 
     Also watches for new containers starting after the shipper launches.
+    Exits cleanly when shutdown_event is set, cancelling all active tasks
+    so buffered log lines are not silently dropped on restart.
     """
     docker_client = docker.from_env()
     active: dict[str, asyncio.Task] = {}
 
-    while True:
+    while not shutdown_event.is_set():
         try:
             containers = _get_containers(docker_client)
             current_ids = {c.id for c in containers}
@@ -133,4 +135,18 @@ async def watch(redis_client) -> None:
         except Exception as e:
             logger.warning("shipper.watch.error", error=type(e).__name__, detail=str(e)[:120])
 
-        await asyncio.sleep(10)  # poll for new containers every 10s
+        try:
+            # Use wait_for so SIGTERM wakes us immediately instead of waiting 10s
+            await asyncio.wait_for(
+                asyncio.shield(shutdown_event.wait()),
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            pass  # normal: no shutdown yet, loop back and poll containers
+
+    # Cancel all active streaming tasks on shutdown
+    for cid, task in list(active.items()):
+        task.cancel()
+    if active:
+        await asyncio.gather(*active.values(), return_exceptions=True)
+        logger.info("shipper.watch.tasks_cancelled", count=len(active))

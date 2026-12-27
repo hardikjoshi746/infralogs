@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from datetime import datetime, timezone
 
 import asyncpg
@@ -34,6 +35,8 @@ def parse_fields(fields: dict) -> LogEvent:
         "timestamp": float(fields["timestamp"]),
         "schema_version": int(fields.get("schema_version", "1")),
         "trace_id": fields.get("trace_id") or None,
+        "latency_ms": float(fields["latency_ms"]) if fields.get("latency_ms") else None,
+        "status": fields.get("status") or None,
         "payload": json.loads(fields["payload"]) if fields.get("payload") else {},
     }
     # model_validate raises ValidationError on bad data — caller routes to DLQ
@@ -58,7 +61,7 @@ async def route_to_dlq(
         "dlq_original_id": message_id,
         "dlq_routed_at": datetime.now(tz=timezone.utc).isoformat(),
     }
-    await redis_client.xadd(DLQ_STREAM, dlq_entry)
+    await redis_client.xadd(DLQ_STREAM, dlq_entry, maxlen=10_000, approximate=True)
     await redis_client.xack(STREAM_NAME, CONSUMER_GROUP, message_id)
     logger.warning(
         "processor.worker.dlq_routed",
@@ -232,13 +235,19 @@ async def run_worker(
         batch_size=BATCH_SIZE,
     )
 
+    last_reclaim_at: float = 0.0
+
     while not shutdown_event.is_set():
-        # Reclaim messages from any dead workers before reading new ones.
-        # Runs every loop iteration — cheap when PEL is empty (returns immediately).
-        try:
-            await reclaim_stale_pending(redis_client, pool, consumer_name)
-        except Exception as exc:
-            logger.error("processor.worker.reclaim_error", error=str(exc))
+        # Reclaim stale pending messages from crashed workers.
+        # Gated to every 30s — XAUTOCLAIM is a Redis round trip and stale
+        # messages only appear after a crash, not on every batch.
+        now = time.monotonic()
+        if now - last_reclaim_at >= 30.0:
+            try:
+                await reclaim_stale_pending(redis_client, pool, consumer_name)
+                last_reclaim_at = time.monotonic()
+            except Exception as exc:
+                logger.error("processor.worker.reclaim_error", error=str(exc))
 
         # Read fresh messages. ">" means "give me only messages not yet delivered
         # to any consumer in this group."

@@ -26,22 +26,46 @@ async def create_pool(dsn: str) -> asyncpg.Pool:
     return pool
 
 
-async def run_migrations(pool: asyncpg.Pool, migration_path: Path) -> None:
-    """Apply SQL migration files idempotently.
+async def run_migrations(pool: asyncpg.Pool, migrations_dir: Path) -> None:
+    """Apply SQL migration files in lexicographic order, skipping already-applied ones.
 
-    Uses pg_advisory_xact_lock so only one worker runs migrations at startup
-    even when multiple processor replicas race. The lock is transaction-scoped
-    and auto-releases on commit/rollback — no explicit unlock needed.
+    Tracks applied filenames in schema_migrations so each file runs exactly
+    once across all restarts and replicas. pg_advisory_xact_lock ensures only
+    one worker executes migrations even when replicas race at startup.
     """
-    sql = migration_path.read_text()
-
     async with pool.acquire() as conn:
         async with conn.transaction():
-            # Lock key 1234567 — arbitrary stable integer, unique to this migration
             await conn.execute("SELECT pg_advisory_xact_lock(1234567)")
-            await conn.execute(sql)
 
-    logger.info("processor.db.migrations_applied", path=str(migration_path))
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    filename   TEXT        PRIMARY KEY,
+                    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+
+            applied = {
+                row["filename"]
+                for row in await conn.fetch("SELECT filename FROM schema_migrations")
+            }
+
+            for migration_file in sorted(migrations_dir.glob("*.sql")):
+                if migration_file.name in applied:
+                    logger.debug(
+                        "processor.db.migration_skipped",
+                        filename=migration_file.name,
+                    )
+                    continue
+
+                await conn.execute(migration_file.read_text())
+                await conn.execute(
+                    "INSERT INTO schema_migrations (filename) VALUES ($1)",
+                    migration_file.name,
+                )
+                logger.info(
+                    "processor.db.migration_applied",
+                    filename=migration_file.name,
+                )
 
 
 async def insert_log(
@@ -69,8 +93,10 @@ async def insert_log(
                 log_timestamp,
                 trace_id,
                 schema_version,
+                latency_ms,
+                status,
                 payload
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
             ON CONFLICT (redis_message_id) DO NOTHING
             """,
             redis_message_id,
@@ -80,6 +106,8 @@ async def insert_log(
             log_timestamp,
             event.trace_id,
             event.schema_version,
+            event.latency_ms,
+            event.status,
             payload_json,
         )
 

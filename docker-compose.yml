@@ -3,7 +3,7 @@ services:
     image: redis:7-alpine
     ports:
       - "127.0.0.1:6380:6379"
-    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: redis-server --maxmemory 256mb --maxmemory-policy noeviction
     deploy:
       resources:
         limits:

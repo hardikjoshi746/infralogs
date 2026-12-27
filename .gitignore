@@ -15,5 +15,8 @@ CLAUDE.md
 # Claude Code metadata
 .claude/
 
+# Secrets — never commit
+.env
+
 # Personal files
 a.py

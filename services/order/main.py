@@ -75,10 +75,10 @@ async def create_order(request: CreateOrder):
     start = time.time()
     logger.info("order.create",
         user_id_hash=anonymize(request.user_id),
-        item=request.item,
-        quantity=request.quantity,
-        price=request.price,
+        quantity=request.quantity,  # numeric signal — safe for anomaly detection
         service="order",
+        # item and price are omitted: purchase details are sensitive business data
+        # and add no signal for anomaly detection.
     )
 
     await asyncio.sleep(random.uniform(0.05, 0.5))

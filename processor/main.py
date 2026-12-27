@@ -15,7 +15,7 @@ from shared.logging import configure_logging
 configure_logging()
 logger = structlog.get_logger()
 
-MIGRATIONS_DIR = Path(__file__).parent / "migrations" / "001_initial.sql"
+MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 
 async def main() -> None:
@@ -48,6 +48,13 @@ async def main() -> None:
         raise
 
     await run_migrations(pool, MIGRATIONS_DIR)
+
+    # Surface any DLQ backlog from previous runs immediately on startup
+    dlq_len = await redis_client.xlen("dlq")
+    if dlq_len > 0:
+        logger.warning("processor.dlq.backlog", depth=dlq_len)
+    else:
+        logger.info("processor.dlq.empty")
 
     # Shutdown coordination: SIGTERM/SIGINT sets the event, run_worker drains
     # its current batch and exits cleanly within stop_grace_period (15s in compose).
