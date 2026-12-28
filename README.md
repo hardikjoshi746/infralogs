@@ -32,13 +32,13 @@ InfraLogs is a self-hosted alternative that goes further: it correlates errors a
 | 3 | Log shipper | Done |
 | 4 | Redis Streams + consumer groups | Done |
 | 5 | Processor workers + Postgres schema | Done |
-| 6 | Anomaly detector (Claude Haiku) | Planned |
+| 6 | Anomaly detector (Claude via Agent SDK) | Done |
 | 7 | Cross-service correlator | Planned |
 | 8 | Alert manager | Planned |
 | 9 | WebSocket dashboard | Planned |
 | — | Dead letter queue | Done |
-| — | LLM cost budgeting + token rate limiter | Planned |
-| — | Log sampling with adaptive rate control | Planned |
+| — | LLM cost budgeting + token rate limiter | Done |
+| — | Log sampling with adaptive rate control | Done (adaptive sampling on high/critical) |
 | — | SLO tracker + error budget monitoring | Planned |
 | — | Log retention policy + tiered compaction | Planned |
 | — | Stream replay / reprocessing from checkpoint | Planned |
@@ -237,26 +237,57 @@ docker exec infralogs-redis-1 redis-cli XRANGE dlq - + COUNT 5
 
 ---
 
-## What's Coming
+### Anomaly Detector (`detector/`)
 
-### Step 6 — Anomaly Detector
+Two-stage pipeline — rule filter first, LLM only on flagged windows:
 
-Two-stage approach to keep LLM costs low:
+**Stage 1 — Rule filter (zero cost)**
+Queries the last 5 minutes of logs per service. Flags if error rate ≥ 10% or p99 latency ≥ 1000ms (env-configurable). No LLM call if the window is clean.
 
-1. **Rule-based filter** — flags error rate spikes, latency outliers, repeated 500s within a window. Fast, cheap, no AI.
-2. **LLM analysis** — only flagged events reach Claude Haiku. Haiku sees cross-service context, not isolated errors, and returns a structured response:
+**Stage 2 — LLM analysis (Claude via Agent SDK)**
+Only flagged windows reach Claude. Three cost-control layers stack in order:
+
+1. **Entropy gate** — Shannon entropy check blocks high-entropy strings (API keys, JWTs) from being sent to the LLM
+2. **Budget counter** — hourly + daily Redis counters cap total calls; fail-closed on budget exhaustion
+3. **Alert dedup** — 10-minute bucket key means multiple detection cycles within a window produce one alert row (`occurrence_count` increments, no spam)
+
+Claude returns structured JSON — root cause, confidence, affected services, suggested fix, severity. This is written to `alert_history` and published to `infralogs:alerts` Redis stream for the Alert Manager.
 
 ```json
 {
-  "root_cause": "Auth token validation bottleneck",
-  "confidence": 0.87,
-  "affected_services": ["payment", "user"],
-  "suggested_fix": "Add connection pooling to the auth client",
-  "severity": "high"
+  "root_cause": "Payment service returning intermittent processing failures with normal latency, pointing to fast-failing application or downstream dependency errors",
+  "confidence": 0.55,
+  "affected_services": ["payment"],
+  "suggested_fix": "Group failed requests by error type to isolate the failing code path; add idempotent retries with backoff if errors prove transient",
+  "severity": "medium"
 }
 ```
 
-Semantic caching sits in front of Haiku: if a similar error pattern was analyzed recently, the cached analysis is returned and the LLM call is skipped entirely.
+**Adaptive sampling** — on `high`/`critical` severity, writes `infralogs:sampling:{service}` to Redis (TTL 5 min), signalling the shipper to capture at full rate during the incident window.
+
+| File | What it does |
+|------|-------------|
+| `detector/rules.py` | 5-min window SQL query, error rate + p99 threshold evaluation |
+| `detector/audit.py` | Shannon entropy gate — blocks secrets from reaching the LLM |
+| `detector/budget.py` | Rolling Redis counters for hourly + daily LLM call caps |
+| `detector/prompts.py` | System prompt (pins JSON output schema) + prompt builder |
+| `detector/haiku.py` | Claude Agent SDK call, response parser |
+| `detector/models.py` | `AnomalyAnalysis` Pydantic model + JSON parser |
+| `detector/alerts.py` | `alert_history` upsert, Redis stream publish, adaptive sampling |
+| `detector/loop.py` | 30s poll cycle across all 3 services, graceful shutdown |
+| `detector/main.py` | Startup: env validation, Redis ping, Postgres check, migrations |
+| `processor/migrations/003_anomaly_tables.sql` | `anomaly_candidates` audit table + `llm_usage` cost tracking |
+
+```bash
+# Run the detector locally (uses Claude Code auth — no separate API key needed)
+REDIS_URL="redis://:redis@localhost:6380" \
+DATABASE_URL="postgresql://infralogs:root@localhost:5432/infralogs" \
+uv run python -m detector.main
+```
+
+---
+
+## What's Coming
 
 ### Step 7 — Cross-service Correlator
 
@@ -411,13 +442,14 @@ All containers run as a system `app` user. `chown -R app:app /app` at build time
 **Log rotation**
 Docker log files capped at 10MB × 3 files per service. Prevents a request flood from filling disk and taking down the host.
 
+**LLM Payload Audit**
+Shannon entropy check in `detector/audit.py` before every Claude call. English prose sits at ~3.5–4.0 bits/char; random base64 and JWTs sit at 5.5–6.0. Threshold of 5.0 blocks secrets without touching normal stats-only prompts. The detector sends only computed numbers (error rate, p99, counts) — never raw log lines.
+
 ### Planned (before pipeline goes live)
 
 **PII Scrubber** — regex-based scrubber in the log shipper, runs before any Redis write, catches patterns the source-level anonymization misses.
 
 **Schema Allowlist** — only fields defined in `LogEvent` pass through the shipper. Unknown fields are dropped.
-
-**LLM Payload Audit** — Shannon entropy check before every Claude Haiku call. High-entropy strings (API keys, JWTs) abort the call rather than exfiltrating to a third-party API.
 
 **Field-level Encryption in Postgres** — `pgcrypto` on sensitive columns. Designed into the schema from day one.
 
@@ -492,8 +524,20 @@ InfraLogs/
 │   ├── worker.py           # XREADGROUP loop, DLQ routing, XAUTOCLAIM crash recovery
 │   ├── db.py               # asyncpg pool, migration runner, idempotent insert_log()
 │   └── migrations/
-│       └── 001_initial.sql # logs + alert_history tables, redis_message_id UNIQUE
-├── detector/               # (planned) anomaly detection
+│       ├── 001_initial.sql # logs + alert_history tables, redis_message_id UNIQUE
+│       ├── 002_add_latency_status.sql
+│       └── 003_anomaly_tables.sql  # anomaly_candidates + llm_usage tables
+├── detector/
+│   ├── Dockerfile          # Copies detector/ + processor/ + shared/
+│   ├── main.py             # Entry point: env validation, Redis+Postgres checks, migrations
+│   ├── loop.py             # 30s poll cycle, per-service error handling, graceful shutdown
+│   ├── rules.py            # Stage 1 rule filter: error rate + p99 thresholds
+│   ├── audit.py            # Shannon entropy gate
+│   ├── budget.py           # Rolling Redis counters: hourly + daily LLM caps
+│   ├── prompts.py          # System prompt + prompt builder
+│   ├── haiku.py            # Claude Agent SDK call + response parsing
+│   ├── models.py           # AnomalyAnalysis Pydantic model
+│   └── alerts.py           # alert_history upsert, Redis stream, adaptive sampling
 ├── dashboard/              # (planned) WebSocket UI
 └── CLAUDE.md               # Build state and session context
 ```

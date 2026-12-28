@@ -183,5 +183,35 @@ services:
     stop_grace_period: 15s
     restart: on-failure
 
+  detector:
+    build:
+      context: .
+      dockerfile: detector/Dockerfile
+    environment:
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-infralogs-dev}@redis:6379}
+      - DATABASE_URL=${DATABASE_URL:-postgresql://infralogs:infralogs-dev@postgres:5432/infralogs}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - LLM_MAX_CALLS_PER_HOUR=${LLM_MAX_CALLS_PER_HOUR:-100}
+      - LLM_MAX_CALLS_PER_DAY=${LLM_MAX_CALLS_PER_DAY:-1000}
+      - RULE_MIN_REQUESTS=${RULE_MIN_REQUESTS:-10}
+      - RULE_ERROR_RATE=${RULE_ERROR_RATE:-0.10}
+      - RULE_P99_LATENCY_MS=${RULE_P99_LATENCY_MS:-1000.0}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./detector:/app/detector:ro
+      - ./processor:/app/processor:ro
+      - ./shared:/app/shared:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+    stop_grace_period: 15s
+    restart: on-failure
+
 volumes:
   postgres_data:
